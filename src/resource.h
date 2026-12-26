@@ -1,0 +1,7 @@
+#pragma once
+
+#define IDI_PEDAL_APP 101
+#define IDI_PEDAL_PAUSED 102
+#define IDI_PEDAL_ERROR 103
+
+#define IDR_DEFAULT_CONFIG 200
