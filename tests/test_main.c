@@ -2,6 +2,7 @@
 #include "../src/config.h"
 #include "../src/engine.h"
 #include "../src/keys.h"
+#include "../src/loglevel.h"
 #include "../src/report.h"
 
 #include <stdio.h>
@@ -274,18 +275,61 @@ static void test_report(void) {
     CHECK(!pedal_report_parse(NULL, 0, &s));
 }
 
+static void test_loglevel(void) {
+    LogLevel lvl = LOG_LEVEL_INFO;
+    CHECK(log_level_parse("debug", &lvl) && lvl == LOG_LEVEL_DEBUG);
+    CHECK(log_level_parse("info", &lvl) && lvl == LOG_LEVEL_INFO);
+    CHECK(log_level_parse("warning", &lvl) && lvl == LOG_LEVEL_WARNING);
+    CHECK(log_level_parse("warn", &lvl) && lvl == LOG_LEVEL_WARNING);
+    CHECK(log_level_parse("error", &lvl) && lvl == LOG_LEVEL_ERROR);
+    CHECK(log_level_parse("DeBuG", &lvl) && lvl == LOG_LEVEL_DEBUG);
+    CHECK(log_level_parse("WARN", &lvl) && lvl == LOG_LEVEL_WARNING);
+    CHECK(!log_level_parse("verbose", &lvl));
+    CHECK(!log_level_parse("", &lvl));
+    CHECK(!log_level_parse("none", &lvl));
+    CHECK(!log_level_parse(NULL, &lvl));
+
+    CHECK(strcmp(log_level_name(LOG_LEVEL_DEBUG), "debug") == 0);
+    CHECK(strcmp(log_level_name(LOG_LEVEL_INFO), "info") == 0);
+    CHECK(strcmp(log_level_name(LOG_LEVEL_WARNING), "warning") == 0);
+    CHECK(strcmp(log_level_name(LOG_LEVEL_ERROR), "error") == 0);
+
+    /* Minimum-severity filtering: configured level hides messages below it. */
+    CHECK(log_level_enabled(LOG_LEVEL_DEBUG, LOG_LEVEL_DEBUG));
+    CHECK(log_level_enabled(LOG_LEVEL_DEBUG, LOG_LEVEL_INFO));
+    CHECK(log_level_enabled(LOG_LEVEL_DEBUG, LOG_LEVEL_WARNING));
+    CHECK(log_level_enabled(LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR));
+
+    CHECK(!log_level_enabled(LOG_LEVEL_INFO, LOG_LEVEL_DEBUG));
+    CHECK(log_level_enabled(LOG_LEVEL_INFO, LOG_LEVEL_INFO));
+    CHECK(log_level_enabled(LOG_LEVEL_INFO, LOG_LEVEL_WARNING));
+    CHECK(log_level_enabled(LOG_LEVEL_INFO, LOG_LEVEL_ERROR));
+
+    CHECK(!log_level_enabled(LOG_LEVEL_WARNING, LOG_LEVEL_DEBUG));
+    CHECK(!log_level_enabled(LOG_LEVEL_WARNING, LOG_LEVEL_INFO));
+    CHECK(log_level_enabled(LOG_LEVEL_WARNING, LOG_LEVEL_WARNING));
+    CHECK(log_level_enabled(LOG_LEVEL_WARNING, LOG_LEVEL_ERROR));
+
+    CHECK(!log_level_enabled(LOG_LEVEL_ERROR, LOG_LEVEL_DEBUG));
+    CHECK(!log_level_enabled(LOG_LEVEL_ERROR, LOG_LEVEL_INFO));
+    CHECK(!log_level_enabled(LOG_LEVEL_ERROR, LOG_LEVEL_WARNING));
+    CHECK(log_level_enabled(LOG_LEVEL_ERROR, LOG_LEVEL_ERROR));
+}
+
 int main(void) {
     int rc = 0;
     rc |= keys_selftest();
     rc |= config_selftest();
     test_engine();
     test_report();
+    test_loglevel();
     if (rc != 0 || failures != 0) {
         fprintf(stderr, "tests failed (%d core failures, %d check failures)\n", rc, failures);
         return 1;
     }
     puts("engine: ok");
     puts("report: ok");
+    puts("loglevel: ok");
     puts("all tests passed");
     return 0;
 }

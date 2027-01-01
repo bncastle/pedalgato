@@ -2,6 +2,7 @@
 #pragma once
 
 #include "keys.h"
+#include "loglevel.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -49,7 +50,7 @@ typedef struct {
 } PedalSlot;
 
 typedef struct {
-    char label[96]; /* "default" or "app:<exe>" */
+    char label[96]; /* "default" or "app:<exe or pattern>" */
     char exe[EXE_NAME_MAX];
     bool has_hold_threshold;
     uint32_t hold_threshold_ms;
@@ -60,6 +61,7 @@ typedef struct {
     Profile base;
     Profile apps[MAX_APP_PROFILES];
     size_t app_count;
+    LogLevel debug_level; /* [config] debug_level; default LOG_LEVEL_INFO */
 } Config;
 
 /* Parses INI text. Returns NULL on error and writes a message like
@@ -72,15 +74,25 @@ Config *config_empty(void);
 void config_free(Config *cfg);
 
 /* Returns the binding for `pedal` given the foreground executable's lowercase
- * basename (e.g. "slack.exe", may be NULL/""). An app section that mentions a
- * pedal replaces the [default] binding for that pedal; unmentioned pedals fall
- * back to [default]. Sets *profile_label to the label to report (the app
- * section when its pedal is used, otherwise "default"). */
+ * basename (e.g. "slack.exe", may be NULL/""). App sections may use the glob
+ * wildcards '*' (any run, including empty) and '?' (one character); matching
+ * is anchored and case-insensitive against the whole basename.
+ *
+ * Every matching app section that mentions the pedal is a candidate. The most
+ * specific one wins: more literal characters, then fewer wildcards (so an
+ * exact name beats a trailing '*'), then the earlier section in the file. A
+ * section that mentions a pedal (including "<pedal> = none") replaces less
+ * specific app layers and [default] for that pedal; unmentioned pedals fall
+ * through to broader matching sections and finally to [default]. Sets
+ * *profile_label to the label to report (the winning app section, otherwise
+ * "default"). */
 const Binding *config_resolve(const Config *cfg, Pedal pedal, const char *fg_exe_lower,
                               const char **profile_label);
 
-/* Normalizes an executable name: basename, ASCII lowercase, ensures ".exe".
- * Returns false if the result is empty or contains invalid characters. */
+/* Normalizes an executable name or app pattern: basename only, ASCII
+ * lowercase, ensures ".exe", collapses runs of '*'. '*' and '?' are kept as
+ * wildcards; all other filename-invalid characters are rejected. Returns
+ * false if the result is empty or contains invalid characters. */
 bool normalize_exe_name(const char *in, char *out, size_t cap);
 
 #ifdef CONFIG_TEST

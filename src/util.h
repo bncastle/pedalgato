@@ -5,6 +5,8 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 
+#include "loglevel.h"
+
 #include <windows.h>
 
 #include <stdbool.h>
@@ -26,5 +28,13 @@ bool win_error_text(DWORD code, char *out, size_t cap);
 
 void log_open(const wchar_t *path);
 void log_close(void);
-void log_printf(const char *fmt, ...);
+/* Sets the minimum severity written to the log (default LOG_LEVEL_INFO). */
+void log_set_level(LogLevel level);
+LogLevel log_get_level(void);
+/* Writes one line when `level` passes the configured threshold. */
+void log_msg(LogLevel level, const char *fmt, ...);
+#define log_debug(...) log_msg(LOG_LEVEL_DEBUG, __VA_ARGS__)
+#define log_info(...) log_msg(LOG_LEVEL_INFO, __VA_ARGS__)
+#define log_warning(...) log_msg(LOG_LEVEL_WARNING, __VA_ARGS__)
+#define log_error(...) log_msg(LOG_LEVEL_ERROR, __VA_ARGS__)
 void format_timestamp(char *out, size_t cap);

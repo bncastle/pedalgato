@@ -6,6 +6,7 @@
 #include <wchar.h>
 
 static HANDLE g_log = INVALID_HANDLE_VALUE;
+static LogLevel g_log_level = LOG_LEVEL_INFO;
 
 uint64_t now_ms(void) {
     return (uint64_t)GetTickCount64();
@@ -165,8 +166,20 @@ void log_close(void) {
     }
 }
 
-void log_printf(const char *fmt, ...) {
-    if (g_log == INVALID_HANDLE_VALUE) {
+void log_set_level(LogLevel level) {
+    if ((int)level < (int)LOG_LEVEL_DEBUG || (int)level > (int)LOG_LEVEL_ERROR) {
+        level = LOG_LEVEL_INFO;
+    }
+    g_log_level = level;
+}
+
+LogLevel log_get_level(void) {
+    return g_log_level;
+}
+
+void log_msg(LogLevel level, const char *fmt, ...) {
+    /* Filter before doing any formatting work. */
+    if (g_log == INVALID_HANDLE_VALUE || !log_level_enabled(g_log_level, level)) {
         return;
     }
     char ts[40];

@@ -92,12 +92,15 @@ static App g;
 
 /* ---- logging helpers ---------------------------------------------------- */
 
-static void log_wide(const char *prefix, const wchar_t *w) {
+static void log_wide(LogLevel level, const char *prefix, const wchar_t *w) {
+    if (!log_level_enabled(log_get_level(), level)) {
+        return;
+    }
     char utf8[APP_PATH_MAX * 3];
     if (!utf16_to_utf8(w, utf8, (int)sizeof(utf8))) {
         snprintf(utf8, sizeof(utf8), "?");
     }
-    log_printf("%s%s", prefix, utf8);
+    log_msg(level, "%s%s", prefix, utf8);
 }
 
 /* ---- tray tooltip / icon / balloon -------------------------------------- */
@@ -189,7 +192,7 @@ static bool tray_add(void) {
         DWORD err = GetLastError();
         static bool logged_add_failure = false;
         if (!logged_add_failure) {
-            log_printf("tray: Shell_NotifyIconW(NIM_ADD) failed: error %lu", (unsigned long)err);
+            log_warning("tray: Shell_NotifyIconW(NIM_ADD) failed: error %lu", (unsigned long)err);
             logged_add_failure = true;
         }
         g.tray_added = false;
@@ -310,7 +313,7 @@ static void dispatch_outputs(const Output *outs, size_t n) {
     for (size_t i = 0; i < n; i++) {
         char desc[256];
         engine_describe_output(&outs[i], desc, sizeof(desc));
-        log_printf("  -> %s", desc);
+        log_info("  -> %s", desc);
         switch (outs[i].kind) {
             case OUT_PRESS:
                 inject_combo_down(&outs[i].combo);
@@ -332,12 +335,12 @@ static void release_all_outputs(const char *why) {
     Output outs[ENGINE_MAX_OUTPUTS];
     size_t n = engine_release_all(&g.engine, outs);
     if (n > 0) {
-        log_printf("releasing held gestures (%s)", why);
+        log_info("releasing held gestures (%s)", why);
     }
     dispatch_outputs(outs, n);
     uint32_t mods = inject_force_release_modifiers();
     if (mods > 0) {
-        log_printf("force-released %lu modifier key(s) (%s)", (unsigned long)mods, why);
+        log_warning("force-released %lu modifier key(s) (%s)", (unsigned long)mods, why);
     }
 }
 
@@ -356,7 +359,7 @@ static void refresh_foreground(void) {
     }
     if (strcmp(exe, g.fg_exe) != 0) {
         snprintf(g.fg_exe, sizeof(g.fg_exe), "%s", exe);
-        log_printf("foreground: %s", g.fg_exe[0] != '\0' ? g.fg_exe : "(unknown)");
+        log_debug("foreground: %s", g.fg_exe[0] != '\0' ? g.fg_exe : "(unknown)");
     }
 }
 
@@ -556,6 +559,7 @@ static bool load_config_file(const wchar_t *path, Config **out, bool *missing, c
 static void schedule_reload(void) {
     g.reload_pending = true;
     g.reload_at = now_ms() + CONFIG_DEBOUNCE_MS;
+    log_debug("config change detected; reload in %u ms", (unsigned)CONFIG_DEBOUNCE_MS);
 }
 
 static void do_reload(bool startup, bool manual) {
@@ -582,7 +586,7 @@ static void do_reload(bool startup, bool manual) {
         /* Keep the last valid config. */
         g.config_error = true;
         snprintf(g.config_error_msg, sizeof(g.config_error_msg), "%s", err);
-        log_printf("config error (keeping previous config): %s", err);
+        log_error("config error (keeping previous config): %s", err);
         if (!startup) {
             refresh_foreground(); /* re-resolve the active foreground */
         }
@@ -594,17 +598,28 @@ static void do_reload(bool startup, bool manual) {
     }
 
     Config *old = g.config;
+    LogLevel previous_level = log_get_level();
     g.config = staging;
     config_free(old);
     g.have_config_file = !missing;
     g.config_error = false;
     g.config_error_msg[0] = '\0';
 
+    LogLevel new_level = g.config->debug_level;
+    log_set_level(new_level);
+    if (new_level != previous_level) {
+        /* Confirm the change at a severity the new level permits, so switching
+         * to a quieter level does not look like the daemon went silent. */
+        LogLevel note_level = new_level <= LOG_LEVEL_INFO ? LOG_LEVEL_INFO : new_level;
+        log_msg(note_level, "log level set to %s", log_level_name(new_level));
+    }
+
     if (missing) {
-        log_wide("config not found at ", g.config_path);
-        log_printf("pedals do nothing until the file exists (restart pedalgato to write a fresh starter)");
+        log_wide(LOG_LEVEL_WARNING, "config not found at ", g.config_path);
+        log_warning(
+            "pedals do nothing until the file exists (restart pedalgato to write a fresh starter)");
     } else {
-        log_printf("config loaded (%u app profile(s))", (unsigned)g.config->app_count);
+        log_info("config loaded (%u app profile(s))", (unsigned)g.config->app_count);
     }
     if (!startup) {
         refresh_foreground();
@@ -629,9 +644,9 @@ static void edge_down(Pedal pedal, uint64_t now) {
         return;
     }
     if (g.fg_exe[0] != '\0') {
-        log_printf("%s down in %s", pedal_name(pedal), g.fg_exe);
+        log_info("%s down in %s", pedal_name(pedal), g.fg_exe);
     } else {
-        log_printf("%s down", pedal_name(pedal));
+        log_info("%s down", pedal_name(pedal));
     }
     if (g.fg_hook == NULL) {
         refresh_foreground(); /* hook unavailable: fall back to a live lookup */
@@ -648,7 +663,7 @@ static void edge_up(Pedal pedal, uint64_t now) {
     if (g.paused) {
         return;
     }
-    log_printf("%s up", pedal_name(pedal));
+    log_info("%s up", pedal_name(pedal));
     Output outs[ENGINE_MAX_OUTPUTS];
     size_t n = engine_up(&g.engine, pedal, now, outs);
     dispatch_outputs(outs, n);
@@ -669,23 +684,33 @@ static void on_hid_state(const PedalState *state) {
         }
     }
     pump_engine(now_ms());
+    bool changed = false;
     for (int i = 0; i < PEDAL_COUNT; i++) {
         bool was = g.prev_pedal.pressed[i];
         bool now = state->pressed[i];
         g.prev_pedal.pressed[i] = now;
+        if (was != now) {
+            changed = true;
+        }
         if (!was && now) {
             edge_down((Pedal)i, now_ms());
         } else if (was && !now) {
             edge_up((Pedal)i, now_ms());
         }
     }
+    if (changed) {
+        log_debug("pedal state: left=%s center=%s right=%s",
+                  state->pressed[PEDAL_LEFT] ? "down" : "up",
+                  state->pressed[PEDAL_CENTER] ? "down" : "up",
+                  state->pressed[PEDAL_RIGHT] ? "down" : "up");
+    }
 }
 
 static void on_hid_connected(void) {
     if (g.connected) {
-        log_printf("pedal reconnected");
+        log_info("pedal reconnected");
     } else {
-        log_printf("pedal connected");
+        log_info("pedal connected");
     }
     /* New handles may belong to a different device instance: drop any state
      * tied to the old one. */
@@ -696,7 +721,7 @@ static void on_hid_connected(void) {
 }
 
 static void on_hid_disconnected(const char *reason) {
-    log_printf("pedal unavailable: %s", reason);
+    log_warning("pedal unavailable: %s", reason);
     g.connected = false;
     memset(&g.prev_pedal, 0, sizeof(g.prev_pedal));
     release_all_outputs("pedal disconnected");
@@ -711,10 +736,10 @@ static void toggle_pause(void) {
         /* Release everything while still "running" so releases are emitted. */
         release_all_outputs("pause");
         g.paused = true;
-        log_printf("paused");
+        log_info("paused");
     } else {
         g.paused = false;
-        log_printf("resumed");
+        log_info("resumed");
         refresh_foreground();
     }
     tray_apply_state(true);
@@ -723,14 +748,14 @@ static void toggle_pause(void) {
 static void handle_command(UINT id) {
     switch (id) {
         case IDM_RELOAD:
-            log_printf("manual reload requested");
+            log_info("manual reload requested");
             do_reload(false, true);
             break;
         case IDM_PAUSE:
             toggle_pause();
             break;
         case IDM_EXIT:
-            log_printf("exit requested from tray menu");
+            log_info("exit requested from tray menu");
             g.exit_requested = true;
             g.running = false;
             PostQuitMessage(0);
@@ -797,7 +822,7 @@ static bool device_name_is_pedal(const wchar_t *name) {
 
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == g.msg_taskbar_created && msg != 0) {
-        log_printf("taskbar recreated; re-adding tray icon");
+        log_info("taskbar recreated; re-adding tray icon");
         g.tray_added = false;
         g.have_tray_state = false;
         tray_apply_state(true);
@@ -976,7 +1001,7 @@ static void run_loop(void) {
             /* Timers are serviced at the top of the loop. */
         } else if (w == WAIT_FAILED) {
             DWORD err = GetLastError();
-            log_printf("MsgWaitForMultipleObjectsEx failed: error %lu", (unsigned long)err);
+            log_error("MsgWaitForMultipleObjectsEx failed: error %lu", (unsigned long)err);
             Sleep(50);
         }
     }
@@ -1249,12 +1274,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev_instance, PWSTR command_l
             log_open(log_arg);
         }
     }
-    log_printf("pedalgato %s starting (pid %lu)", APP_VERSION, (unsigned long)GetCurrentProcessId());
-    log_wide("config: ", g.config_path);
+    log_info("pedalgato %s starting (pid %lu)", APP_VERSION, (unsigned long)GetCurrentProcessId());
+    log_wide(LOG_LEVEL_INFO, "config: ", g.config_path);
 
     bool starter_created = false;
     if (!ensure_parent_directories(g.config_path)) {
-        log_printf("warning: could not create the config directory; will keep retrying");
+        log_warning("could not create the config directory; will keep retrying");
     } else {
         /* First run (or a --config path that does not exist yet): create a
          * starter file instead of starting with no configuration at all. */
@@ -1262,9 +1287,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev_instance, PWSTR command_l
         StarterResult sr = write_starter_config(g.config_path, starter_err, sizeof(starter_err));
         if (sr == STARTER_CREATED) {
             starter_created = true;
-            log_wide("config not found; wrote starter config to ", g.config_path);
+            log_wide(LOG_LEVEL_INFO, "config not found; wrote starter config to ", g.config_path);
         } else if (sr == STARTER_FAILED) {
-            log_printf("warning: could not create a starter config: %s", starter_err);
+            log_warning("could not create a starter config: %s", starter_err);
         }
     }
 
@@ -1278,7 +1303,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev_instance, PWSTR command_l
     wc.lpszClassName = WINDOW_CLASS;
     if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         DWORD err = GetLastError();
-        log_printf("RegisterClassExW failed: error %lu", (unsigned long)err);
+        log_error("RegisterClassExW failed: error %lu", (unsigned long)err);
         fatal_box(L"RegisterClassExW", err);
         log_close();
         return 1;
@@ -1287,7 +1312,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev_instance, PWSTR command_l
                              instance, NULL);
     if (g.hwnd == NULL) {
         DWORD err = GetLastError();
-        log_printf("CreateWindowExW failed: error %lu", (unsigned long)err);
+        log_error("CreateWindowExW failed: error %lu", (unsigned long)err);
         fatal_box(L"CreateWindowExW", err);
         log_close();
         return 1;
@@ -1295,7 +1320,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev_instance, PWSTR command_l
     g.msg_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
 
     if (!load_icons()) {
-        log_printf("warning: could not load tray icons");
+        log_warning("could not load tray icons");
     }
 
     DEV_BROADCAST_DEVICEINTERFACE_W filter;
@@ -1305,7 +1330,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev_instance, PWSTR command_l
     filter.dbcc_classguid = GUID_DEVINTERFACE_HID;
     g.dev_notify = RegisterDeviceNotificationW(g.hwnd, &filter, DEVICE_NOTIFY_WINDOW_HANDLE);
     if (g.dev_notify == NULL) {
-        log_printf("warning: RegisterDeviceNotificationW failed: error %lu",
+        log_warning("RegisterDeviceNotificationW failed: error %lu",
                    (unsigned long)GetLastError());
     }
 
@@ -1313,12 +1338,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev_instance, PWSTR command_l
                                 fg_win_event_proc, 0, 0,
                                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     if (g.fg_hook == NULL) {
-        log_printf("warning: SetWinEventHook failed: error %lu", (unsigned long)GetLastError());
+        log_warning("SetWinEventHook failed: error %lu", (unsigned long)GetLastError());
     }
 
     g.config = config_empty();
     if (g.config == NULL) {
-        log_printf("out of memory");
+        log_error("out of memory");
         return 1;
     }
     engine_init(&g.engine);
@@ -1343,7 +1368,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev_instance, PWSTR command_l
     } else {
         g.connected = false;
         g.hid_retry_at = now_ms() + HID_RETRY_MS;
-        log_printf("pedal not found; waiting for it to be connected");
+        log_info("pedal not found; waiting for it to be connected");
         tray_apply_state(true);
     }
     if (early_watch_change) {
@@ -1352,7 +1377,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev_instance, PWSTR command_l
 
     /* Give pages touched only during startup back to the OS. */
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
-    log_printf("ready");
+    log_info("ready");
 
     /* First run: tell the user a starter config was written and offer to show
      * it in Explorer. Shown after "ready" so the tray icon already exists. */
@@ -1383,7 +1408,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev_instance, PWSTR command_l
     destroy_icons();
     config_free(g.config);
     g.config = NULL;
-    log_printf("shutting down");
+    log_info("shutting down");
     log_close();
     if (g.mutex != NULL) {
         CloseHandle(g.mutex);

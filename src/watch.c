@@ -10,12 +10,12 @@
 #define WATCH_RETRY_MS 1000u
 #define WATCH_RECHECK_MS 3000u
 
-static void log_dir(const char *prefix, const wchar_t *dir, const char *suffix) {
+static void log_dir(LogLevel level, const char *prefix, const wchar_t *dir, const char *suffix) {
     char dir_utf8[APP_PATH_MAX * 3];
     if (!utf16_to_utf8(dir, dir_utf8, (int)sizeof(dir_utf8))) {
         snprintf(dir_utf8, sizeof(dir_utf8), "?");
     }
-    log_printf("%s%s%s", prefix, dir_utf8, suffix);
+    log_msg(level, "%s%s%s", prefix, dir_utf8, suffix);
 }
 
 static void close_dir_handle(Watch *w) {
@@ -35,7 +35,7 @@ void watch_init(Watch *w, const wchar_t *config_path) {
     w->dir = INVALID_HANDLE_VALUE;
     w->event = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (w->event == NULL) {
-        log_printf("watch: CreateEvent failed: error %lu", (unsigned long)GetLastError());
+        log_warning("watch: CreateEvent failed: error %lu", (unsigned long)GetLastError());
     }
 
     const wchar_t *last = NULL;
@@ -92,7 +92,7 @@ static bool open_directory(Watch *w, uint64_t now_ms) {
             win_error_text(err, text, sizeof(text));
             char suffix[220];
             snprintf(suffix, sizeof(suffix), ": %s (error %lu); retrying", text, (unsigned long)err);
-            log_dir("watch: cannot open config directory ", w->dir_path, suffix);
+            log_dir(LOG_LEVEL_WARNING, "watch: cannot open config directory ", w->dir_path, suffix);
             w->warned = true;
         }
         return false;
@@ -139,7 +139,8 @@ static bool arm_read(Watch *w, uint64_t now_ms) {
                 char suffix[220];
                 snprintf(suffix, sizeof(suffix), ": %s (error %lu); retrying", text,
                          (unsigned long)err);
-                log_dir("watch: ReadDirectoryChangesW failed for ", w->dir_path, suffix);
+                log_dir(LOG_LEVEL_WARNING, "watch: ReadDirectoryChangesW failed for ",
+                        w->dir_path, suffix);
                 w->warned = true;
             }
             return false;
@@ -150,7 +151,7 @@ static bool arm_read(Watch *w, uint64_t now_ms) {
     w->recheck_at_ms = now_ms + WATCH_RECHECK_MS;
     if (!w->ever_armed) {
         w->ever_armed = true;
-        log_dir("watching ", w->dir_path, " for config changes");
+        log_dir(LOG_LEVEL_INFO, "watching ", w->dir_path, " for config changes");
     }
     return true;
 }
@@ -222,8 +223,8 @@ void watch_on_signal(Watch *w, bool *changed) {
         }
         char text[160];
         win_error_text(err, text, sizeof(text));
-        log_printf("watch: pending read failed (%s, error %lu); re-opening", text,
-                   (unsigned long)err);
+        log_warning("watch: pending read failed (%s, error %lu); re-opening", text,
+                    (unsigned long)err);
         close_dir_handle(w);
         w->retry_at_ms = now_ms() + WATCH_RETRY_MS;
         return;
@@ -231,6 +232,8 @@ void watch_on_signal(Watch *w, bool *changed) {
     w->pending = false;
     if (buffer_mentions_config(w, bytes)) {
         *changed = true;
+    } else {
+        log_dir(LOG_LEVEL_DEBUG, "watch: ignoring unrelated change in ", w->dir_path, "");
     }
     arm_read(w, now_ms());
 }
@@ -241,7 +244,9 @@ void watch_tick(Watch *w, uint64_t now_ms, bool *changed) {
          * event loop keeps sleeping instead of waking immediately forever. */
         w->recheck_at_ms = now_ms + WATCH_RECHECK_MS;
         if (!directory_still_same(w)) {
-            log_dir("watch: config directory was removed or replaced; re-opening ", w->dir_path, "");
+            log_dir(LOG_LEVEL_WARNING,
+                    "watch: config directory was removed or replaced; re-opening ", w->dir_path,
+                    "");
             close_dir_handle(w);
             w->retry_at_ms = now_ms;
             w->ever_armed = true; /* avoid a second "watching" line */

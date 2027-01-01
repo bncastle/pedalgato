@@ -384,20 +384,20 @@ static void toast_open_folder(const wchar_t *path) {
         swprintf(args, APP_PATH_MAX + 32, L"/select,\"%ls\"", path);
         HINSTANCE r = ShellExecuteW(NULL, L"open", L"explorer.exe", args, NULL, SW_SHOWNORMAL);
         if ((INT_PTR)r > 32) {
-            log_printf("toast: opened Explorer at the config file location");
+            log_info("toast: opened Explorer at the config file location");
             return;
         }
     }
     if (dir[0] != L'\0') {
         HINSTANCE r = ShellExecuteW(NULL, L"open", dir, NULL, NULL, SW_SHOWNORMAL);
         if ((INT_PTR)r > 32) {
-            log_printf("toast: opened Explorer at the config folder");
+            log_info("toast: opened Explorer at the config folder");
             return;
         }
-        log_printf("toast: could not open Explorer (ShellExecute returned %lld)",
-                   (long long)(INT_PTR)r);
+        log_warning("toast: could not open Explorer (ShellExecute returned %lld)",
+                    (long long)(INT_PTR)r);
     } else {
-        log_printf("toast: cannot open Explorer: config path has no folder");
+        log_warning("toast: cannot open Explorer: config path has no folder");
     }
 }
 
@@ -506,7 +506,8 @@ bool toast_show_starter(const wchar_t *config_path) {
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
         wc.lpszClassName = TOAST_CLASS;
         if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-            log_printf("toast: RegisterClassExW failed: error %lu", (unsigned long)GetLastError());
+            log_error("toast: RegisterClassExW failed: error %lu",
+                      (unsigned long)GetLastError());
             return false;
         }
         g_class_registered = true;
@@ -517,7 +518,7 @@ bool toast_show_starter(const wchar_t *config_path) {
         g_toast.dpi = 96;
     }
     if (!toast_create_gdi() || !toast_layout()) {
-        log_printf("toast: could not prepare the starter config notification");
+        log_error("toast: could not prepare the starter config notification");
         toast_free_gdi();
         return false;
     }
@@ -545,7 +546,7 @@ bool toast_show_starter(const wchar_t *config_path) {
                                 WS_POPUP | WS_CLIPCHILDREN, x, y, g_toast.width, g_toast.height,
                                 NULL, NULL, g_toast.inst, NULL);
     if (hwnd == NULL) {
-        log_printf("toast: CreateWindowExW failed: error %lu", (unsigned long)GetLastError());
+        log_error("toast: CreateWindowExW failed: error %lu", (unsigned long)GetLastError());
         toast_free_gdi();
         return false;
     }
@@ -561,8 +562,8 @@ bool toast_show_starter(const wchar_t *config_path) {
     g_toast.btn_dismiss =
         toast_make_button(hwnd, TOAST_ID_DISMISS, TOAST_DISMISS, &g_toast.rc_btn_dismiss);
     if (g_toast.btn_open == NULL || g_toast.btn_dismiss == NULL) {
-        log_printf("toast: could not create notification buttons: error %lu",
-                   (unsigned long)GetLastError());
+        log_error("toast: could not create notification buttons: error %lu",
+                  (unsigned long)GetLastError());
         DestroyWindow(hwnd); /* WM_DESTROY releases the GDI objects */
         return false;
     }
@@ -572,7 +573,7 @@ bool toast_show_starter(const wchar_t *config_path) {
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     g_toast.ticks = 0;
     SetTimer(hwnd, TOAST_TIMER_ID, 1000, NULL);
-    log_printf("toast: starter config notification shown");
+    log_info("toast: starter config notification shown");
     return true;
 }
 

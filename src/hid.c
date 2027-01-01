@@ -82,7 +82,7 @@ static bool start_read(HidDev *d) {
     }
     char text[160];
     win_error_text(err, text, sizeof(text));
-    log_printf("HID ReadFile failed: %s (%lu)", text, (unsigned long)err);
+    log_error("HID ReadFile failed: %s (%lu)", text, (unsigned long)err);
     d->read_pending = false;
     return false;
 }
@@ -127,7 +127,7 @@ static void open_interface(const wchar_t *path, DWORD *last_err) {
     }
     DWORD report_len = caps.InputReportByteLength;
     if (report_len < 7 || report_len > HID_REPORT_MAX) {
-        log_printf("HID: ignoring interface with input report length %lu", (unsigned long)report_len);
+        log_debug("HID: ignoring interface with input report length %lu", (unsigned long)report_len);
         CloseHandle(file);
         return;
     }
@@ -158,8 +158,8 @@ static void open_interface(const wchar_t *path, DWORD *last_err) {
         return;
     }
     g_open_count++;
-    log_printf("HID: opened pedal interface (usage page 0x%04x, usage 0x%04x, input %lu bytes)",
-               (unsigned)caps.UsagePage, (unsigned)caps.Usage, (unsigned long)report_len);
+    log_info("HID: opened pedal interface (usage page 0x%04x, usage 0x%04x, input %lu bytes)",
+             (unsigned)caps.UsagePage, (unsigned)caps.Usage, (unsigned long)report_len);
 }
 
 /* Returns the number of open matching interfaces. */
@@ -221,8 +221,8 @@ bool hid_rescan(void) {
     if (was_connected) {
         char text[160];
         win_error_text(last_err, text, sizeof(text));
-        log_printf("HID: pedal unavailable after rescan (%s, error %lu)", text,
-                   (unsigned long)last_err);
+        log_warning("HID: pedal unavailable after rescan (%s, error %lu)", text,
+                    (unsigned long)last_err);
         if (g_cb.on_disconnected != NULL) {
             g_cb.on_disconnected("Stream Deck Pedal disconnected");
         }
@@ -270,7 +270,7 @@ void hid_handle_signal(HANDLE h) {
         }
         char text[160];
         win_error_text(err, text, sizeof(text));
-        log_printf("HID read failed: %s (%lu)", text, (unsigned long)err);
+        log_error("HID read failed: %s (%lu)", text, (unsigned long)err);
         fail_all("Stream Deck Pedal disconnected");
         return;
     }

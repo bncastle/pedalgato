@@ -29,8 +29,8 @@ static bool send_key(uint16_t vk, bool extended, bool up) {
     UINT sent = SendInput(1, &in, sizeof(in));
     if (sent != 1) {
         DWORD err = GetLastError();
-        log_printf("SendInput failed (%s vk=0x%02x): error %lu", up ? "up" : "down",
-                   (unsigned)vk, (unsigned long)err);
+        log_error("SendInput failed (%s vk=0x%02x): error %lu", up ? "up" : "down",
+                  (unsigned)vk, (unsigned long)err);
         return false;
     }
     return true;

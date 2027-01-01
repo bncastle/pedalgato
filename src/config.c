@@ -108,18 +108,27 @@ bool normalize_exe_name(const char *in, char *out, size_t cap) {
         e--;
     }
     char tmp[256];
-    size_t n = (size_t)(e - base);
-    if (n == 0 || n >= sizeof(tmp) - 4) {
-        return false;
-    }
-    for (size_t i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)base[i];
-        if (c < 0x20 || c == 0x7F || strchr("<>:\"/\\|?*", (int)c) != NULL) {
+    size_t n = 0;
+    /* Patterns allow '*' (any run, including empty) and '?' (one character). */
+    for (const char *p = base; p < e; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20 || c == 0x7F || strchr("<>:\"/\\|", (int)c) != NULL) {
             return false;
         }
-        tmp[i] = lower_ascii((char)c);
+        /* Wildcards '*' and '?' pass through; collapse runs of '*' so
+         * godot**.exe and godot*.exe are the same canonical pattern. */
+        if (c == '*' && n > 0 && tmp[n - 1] == '*') {
+            continue;
+        }
+        if (n >= sizeof(tmp) - 5) {
+            return false;
+        }
+        tmp[n++] = lower_ascii((char)c);
     }
     tmp[n] = '\0';
+    if (n == 0) {
+        return false;
+    }
     if (!(n > 4 && strcmp(tmp + n - 4, ".exe") == 0)) {
         if (n + 4 >= sizeof(tmp)) {
             return false;
@@ -156,6 +165,7 @@ Config *config_empty(void) {
     Config *c = (Config *)calloc(1, sizeof(*c));
     if (c != NULL) {
         strcpy(c->base.label, "default");
+        c->debug_level = LOG_LEVEL_INFO;
     }
     return c;
 }
@@ -249,9 +259,17 @@ static bool clean_value(const char *s, char *out, size_t cap, bool *is_none, cha
     return true;
 }
 
+typedef enum {
+    SEC_NONE = 0,
+    SEC_DEFAULT,
+    SEC_APP,
+    SEC_CONFIG
+} SectionKind;
+
 typedef struct {
     bool active;
-    Profile *profile;
+    SectionKind kind;
+    Profile *profile; /* NULL for [config] */
     int header_line;
     bool have_threshold;
     int threshold_line;
@@ -263,11 +281,12 @@ typedef struct {
     bool pth_set[PEDAL_COUNT];
     uint32_t pth_val[PEDAL_COUNT];
     int pth_line[PEDAL_COUNT];
+    bool have_debug_level;
+    int debug_level_line;
 } Section;
 
 static bool handle_kv(Config *cfg, Section *sec, const char *line, int line_no, char *err,
                       size_t err_cap) {
-    (void)cfg;
     Profile *prof = sec->profile;
     const char *eq = strchr(line, '=');
     if (eq == NULL) {
@@ -300,6 +319,47 @@ static bool handle_kv(Config *cfg, Section *sec, const char *line, int line_no, 
     char val[160];
     bool is_none = false;
     if (!clean_value(eq + 1, val, sizeof(val), &is_none, err, err_cap, line_no)) {
+        return false;
+    }
+
+    /* [config] holds daemon-wide settings; debug_level is the first one. */
+    if (sec->kind == SEC_CONFIG) {
+        if (strcmp(key, "debug_level") == 0) {
+            if (sec->have_debug_level) {
+                seterr(err, err_cap, line_no,
+                       "duplicate debug_level (first set on line %d)", sec->debug_level_line);
+                return false;
+            }
+            LogLevel level;
+            if (is_none || !log_level_parse(val, &level)) {
+                seterr(err, err_cap, line_no,
+                       "debug_level must be debug, info, warning, or error");
+                return false;
+            }
+            sec->have_debug_level = true;
+            sec->debug_level_line = line_no;
+            cfg->debug_level = level;
+            return true;
+        }
+        if (strcmp(key, "level") == 0 || strcmp(key, "log_level") == 0) {
+            seterr(err, err_cap, line_no,
+                   "unknown key \"%s\" in [config] (use \"debug_level = debug|info|warning|error\")",
+                   key);
+            return false;
+        }
+        seterr(err, err_cap, line_no, "unknown key \"%s\" in [config] (expected debug_level)", key);
+        return false;
+    }
+
+    if (strcmp(key, "debug_level") == 0) {
+        seterr(err, err_cap, line_no, "debug_level is only allowed in the [config] section");
+        return false;
+    }
+    if (strcmp(key, "level") == 0 || strcmp(key, "log_level") == 0) {
+        seterr(err, err_cap, line_no,
+               "unknown key \"%s\" (log verbosity is set as \"debug_level\" in the [config] "
+               "section)",
+               key);
         return false;
     }
 
@@ -443,7 +503,8 @@ static bool finish_section(Section *sec, char *err, size_t err_cap) {
 }
 
 static bool parse_section(const char *line, int line_no, Config *cfg, Section *sec,
-                          bool *have_default, int *default_line, char *err, size_t err_cap) {
+                          bool *have_default, int *default_line, bool *have_config,
+                          int *config_line, char *err, size_t err_cap) {
     const char *close = strchr(line, ']');
     if (close == NULL) {
         seterr(err, err_cap, line_no, "missing ']' in section header");
@@ -492,15 +553,33 @@ static bool parse_section(const char *line, int line_no, Config *cfg, Section *s
         *default_line = line_no;
         memset(sec, 0, sizeof(*sec));
         sec->active = true;
+        sec->kind = SEC_DEFAULT;
         sec->profile = &cfg->base;
         sec->header_line = line_no;
         strcpy(cfg->base.label, "default");
         return true;
     }
 
+    if (ieq(name, "config")) {
+        if (*have_config) {
+            seterr(err, err_cap, line_no, "duplicate [config] section (first on line %d)",
+                   *config_line);
+            return false;
+        }
+        *have_config = true;
+        *config_line = line_no;
+        memset(sec, 0, sizeof(*sec));
+        sec->active = true;
+        sec->kind = SEC_CONFIG;
+        sec->profile = NULL;
+        sec->header_line = line_no;
+        return true;
+    }
+
     if (!starts_with_ci(name, "app:")) {
         seterr(err, err_cap, line_no,
-               "unknown section [%s] (expected [default] or [app:<exe>.exe])", name);
+               "unknown section [%s] (expected [default], [config], or [app:<exe or pattern>])",
+               name);
         return false;
     }
 
@@ -538,6 +617,7 @@ static bool parse_section(const char *line, int line_no, Config *cfg, Section *s
 
     memset(sec, 0, sizeof(*sec));
     sec->active = true;
+    sec->kind = SEC_APP;
     sec->profile = prof;
     sec->header_line = line_no;
     return true;
@@ -592,6 +672,8 @@ Config *config_parse(const char *text, size_t len, char *err, size_t err_cap) {
     memset(&sec, 0, sizeof(sec));
     bool have_default = false;
     int default_line = 0;
+    bool have_config = false;
+    int config_line = 0;
 
     size_t pos = 0;
     if (len >= 3 && (unsigned char)text[0] == 0xEF && (unsigned char)text[1] == 0xBB &&
@@ -639,15 +721,16 @@ Config *config_parse(const char *text, size_t len, char *err, size_t err_cap) {
         line[e - b] = '\0';
 
         if (line[0] == '[') {
-            if (!parse_section(line, line_no, cfg, &sec, &have_default, &default_line, err,
-                               err_cap)) {
+            if (!parse_section(line, line_no, cfg, &sec, &have_default, &default_line,
+                               &have_config, &config_line, err, err_cap)) {
                 ok = false;
                 break;
             }
         } else {
             if (!sec.active) {
                 seterr(err, err_cap, line_no,
-                       "setting outside of a section (start with [default] or [app:<exe>.exe])");
+                       "setting outside of a section (start with [default], [config], or "
+                       "[app:<exe or pattern>])");
                 ok = false;
                 break;
             }
@@ -672,6 +755,64 @@ Config *config_parse(const char *text, size_t len, char *err, size_t err_cap) {
     return cfg;
 }
 
+/* Anchored glob match for an app pattern against an executable basename.
+ * Both strings are already normalized to lowercase. '*' matches any run of
+ * characters (including none), '?' matches exactly one character. Iterative
+ * with backtracking to the last '*', no recursion and no allocation. */
+static bool exe_pattern_match(const char *pat, const char *name) {
+    const char *p = pat;
+    const char *s = name;
+    const char *star = NULL;
+    const char *star_s = NULL;
+    while (*s != '\0') {
+        if (*p == '*') {
+            star = p++;
+            star_s = s;
+        } else if (*p == '?' || (*p != '\0' && lower_ascii(*p) == lower_ascii(*s))) {
+            p++;
+            s++;
+        } else if (star != NULL) {
+            p = star + 1;
+            s = ++star_s;
+        } else {
+            return false;
+        }
+    }
+    while (*p == '*') {
+        p++;
+    }
+    return *p == '\0';
+}
+
+/* Counts a pattern's literal and wildcard characters. */
+static void pattern_score(const char *pat, size_t *literal, size_t *wildcards) {
+    size_t lit = 0;
+    size_t wild = 0;
+    for (const char *p = pat; *p != '\0'; p++) {
+        if (*p == '*' || *p == '?') {
+            wild++;
+        } else {
+            lit++;
+        }
+    }
+    *literal = lit;
+    *wildcards = wild;
+}
+
+/* True when candidate A (lit_a/wild_a at index idx_a) is more specific than
+ * B: more literal characters, then fewer wildcards (exact beats a trailing
+ * '*'), then the earlier section in the file. */
+static bool pattern_more_specific(size_t lit_a, size_t wild_a, size_t idx_a, size_t lit_b,
+                                  size_t wild_b, size_t idx_b) {
+    if (lit_a != lit_b) {
+        return lit_a > lit_b;
+    }
+    if (wild_a != wild_b) {
+        return wild_a < wild_b;
+    }
+    return idx_a < idx_b;
+}
+
 const Binding *config_resolve(const Config *cfg, Pedal pedal, const char *fg_exe_lower,
                               const char **profile_label) {
     if (profile_label != NULL) {
@@ -682,17 +823,35 @@ const Binding *config_resolve(const Config *cfg, Pedal pedal, const char *fg_exe
     }
     int p = (int)pedal;
     if (fg_exe_lower != NULL && fg_exe_lower[0] != '\0') {
+        /* Every matching app section that defines this pedal is a candidate;
+         * the most specific pattern wins. Sections that do not mention the
+         * pedal are skipped, so bindings cascade from specific to broad app
+         * patterns and finally to [default]. */
+        const Profile *best = NULL;
+        size_t best_lit = 0;
+        size_t best_wild = 0;
+        size_t best_idx = 0;
         for (size_t i = 0; i < cfg->app_count; i++) {
             const Profile *app = &cfg->apps[i];
-            if (strcmp(app->exe, fg_exe_lower) == 0) {
-                if (app->pedals[p].defined) {
-                    if (profile_label != NULL) {
-                        *profile_label = app->label;
-                    }
-                    return &app->pedals[p].binding;
-                }
-                break; /* fall back to [default] */
+            if (!app->pedals[p].defined || !exe_pattern_match(app->exe, fg_exe_lower)) {
+                continue;
             }
+            size_t lit;
+            size_t wild;
+            pattern_score(app->exe, &lit, &wild);
+            if (best == NULL ||
+                pattern_more_specific(lit, wild, i, best_lit, best_wild, best_idx)) {
+                best = app;
+                best_lit = lit;
+                best_wild = wild;
+                best_idx = i;
+            }
+        }
+        if (best != NULL) {
+            if (profile_label != NULL) {
+                *profile_label = best->label;
+            }
+            return &best->pedals[p].binding;
         }
     }
     if (cfg->base.pedals[p].defined) {
@@ -774,6 +933,162 @@ int config_selftest(void) {
     assert(b->hold_threshold_ms == 120); /* per-pedal threshold override */
     config_free(c);
 
+    /* Wildcard app patterns: anchored glob over the normalized basename. */
+    const char *wcfg =
+        "[default]\n"
+        "right.tap = ctrl+z\n"
+        "[app:*.exe]\n"
+        "left.tap = f1\n"
+        "[app:Godot*.exe]\n"
+        "left.tap = f2\n"
+        "center.tap = f8\n"
+        "[app:godot_v4.9*.exe]\n"
+        "left.tap = f3\n"
+        "center.tap = f4\n"
+        "[app:godot_v4.9-beta1_win64.exe]\n"
+        "left.tap = f5\n"
+        "[app:godot_v4.8*.exe]\n"
+        "left = none\n"
+        "[app:tool?.exe]\n"
+        "center.tap = f6\n";
+    c = config_parse(wcfg, strlen(wcfg), err, sizeof(err));
+    if (c == NULL) {
+        fprintf(stderr, "config_selftest: wildcard parse failed: %s\n", err);
+        return 1;
+    }
+    assert(c->app_count == 6);
+    assert(strcmp(c->apps[1].exe, "godot*.exe") == 0);
+    assert(strcmp(c->apps[1].label, "app:godot*.exe") == 0);
+
+    /* Both Godot releases match godot*.exe; the more specific pattern wins. */
+    b = config_resolve(c, PEDAL_LEFT, "godot_v4.9-beta1_win64.exe", &label);
+    assert(b != NULL && b->has_tap && b->tap.vk == 0x74 /* f5 */);
+    assert(strcmp(label, "app:godot_v4.9-beta1_win64.exe") == 0);
+    b = config_resolve(c, PEDAL_CENTER, "godot_v4.9-beta1_win64.exe", &label);
+    assert(b != NULL && b->tap.vk == 0x73 /* f4 */);
+    assert(strcmp(label, "app:godot_v4.9*.exe") == 0);
+    b = config_resolve(c, PEDAL_RIGHT, "godot_v4.9-beta1_win64.exe", &label);
+    assert(b != NULL && b->tap.vk == 'Z' && strcmp(label, "default") == 0);
+
+    b = config_resolve(c, PEDAL_LEFT, "godot_v4.9-rc1_win64.exe", &label);
+    assert(b != NULL && b->tap.vk == 0x72 /* f3 */);
+    assert(strcmp(label, "app:godot_v4.9*.exe") == 0);
+    b = config_resolve(c, PEDAL_LEFT, "godot_v4.7-stable_win64.exe", &label);
+    assert(b != NULL && b->tap.vk == 0x71 /* f2 */);
+    assert(strcmp(label, "app:godot*.exe") == 0);
+    b = config_resolve(c, PEDAL_CENTER, "godot_v4.7-stable_win64.exe", &label);
+    assert(b != NULL && b->tap.vk == 0x77 /* f8 */);
+    assert(strcmp(label, "app:godot*.exe") == 0);
+
+    /* 'none' in the more specific pattern blocks broader patterns and default. */
+    b = config_resolve(c, PEDAL_LEFT, "godot_v4.8-stable_win64.exe", &label);
+    assert(b != NULL && !b->has_press && !b->has_tap && !b->has_hold);
+    assert(strcmp(label, "app:godot_v4.8*.exe") == 0);
+    b = config_resolve(c, PEDAL_CENTER, "godot_v4.8-stable_win64.exe", &label);
+    assert(b != NULL && b->tap.vk == 0x77 /* f8 */);
+    assert(strcmp(label, "app:godot*.exe") == 0);
+
+    /* Anchoring: godot*.exe does not match a name it is not a prefix of. */
+    b = config_resolve(c, PEDAL_LEFT, "mygodot_v4.9-beta1_win64.exe", &label);
+    assert(b != NULL && b->tap.vk == 0x70 /* f1 */);
+    assert(strcmp(label, "app:*.exe") == 0);
+    assert(config_resolve(c, PEDAL_CENTER, "mygodot_v4.9-beta1_win64.exe", &label) == NULL);
+
+    /* '?' matches exactly one character, and a non-matching app falls back. */
+    b = config_resolve(c, PEDAL_CENTER, "tool1.exe", &label);
+    assert(b != NULL && b->tap.vk == 0x75 /* f6 */);
+    assert(strcmp(label, "app:tool?.exe") == 0);
+    assert(config_resolve(c, PEDAL_CENTER, "tool12.exe", &label) == NULL);
+    assert(config_resolve(c, PEDAL_CENTER, "tool.exe", &label) == NULL);
+    b = config_resolve(c, PEDAL_RIGHT, "slack.exe", &label);
+    assert(b != NULL && b->tap.vk == 'Z' && strcmp(label, "default") == 0);
+    config_free(c);
+
+    /* Specificity: more literal characters wins regardless of file order;
+     * ties prefer fewer wildcards, then the earlier section. */
+    const char *scfg =
+        "[app:godot*.exe]\nleft.tap = f1\n"
+        "[app:godot_v*_win64.exe]\nleft.tap = f2\n"
+        "[app:godot.exe]\nleft.tap = f3\n";
+    c = config_parse(scfg, strlen(scfg), err, sizeof(err));
+    assert(c != NULL && c->app_count == 3);
+    b = config_resolve(c, PEDAL_LEFT, "godot_v4_win64.exe", &label);
+    assert(b != NULL && b->tap.vk == 0x71 /* f2 */);
+    assert(strcmp(label, "app:godot_v*_win64.exe") == 0);
+    /* godot.exe and godot*.exe both match with 9 literals; fewer wildcards wins. */
+    b = config_resolve(c, PEDAL_LEFT, "godot.exe", &label);
+    assert(b != NULL && b->tap.vk == 0x72 /* f3 */);
+    assert(strcmp(label, "app:godot.exe") == 0);
+    config_free(c);
+
+    const char *tcfg =
+        "[app:*godot.exe]\nleft.tap = f1\n"
+        "[app:godot*.exe]\nleft.tap = f2\n";
+    c = config_parse(tcfg, strlen(tcfg), err, sizeof(err));
+    assert(c != NULL);
+    b = config_resolve(c, PEDAL_LEFT, "godot.exe", &label);
+    assert(b != NULL && b->tap.vk == 0x70 /* f1 */);
+    assert(strcmp(label, "app:*godot.exe") == 0);
+    config_free(c);
+
+    /* Wildcard patterns normalize like exact names: path dropped, lowercased,
+     * ".exe" appended. */
+    const char *ncfg =
+        "[app:C:\\Games\\Godot*]\nleft.tap = a\n"
+        "[app:Tool?.EXE]\nleft.tap = b\n";
+    c = config_parse(ncfg, strlen(ncfg), err, sizeof(err));
+    assert(c != NULL && c->app_count == 2);
+    assert(strcmp(c->apps[0].exe, "godot*.exe") == 0);
+    assert(strcmp(c->apps[0].label, "app:godot*.exe") == 0);
+    assert(strcmp(c->apps[1].exe, "tool?.exe") == 0);
+    assert(strcmp(c->apps[1].label, "app:tool?.exe") == 0);
+    config_free(c);
+
+    /* [config] debug_level: global log verbosity, default info. Empty or
+     * absent [config] leaves it at info; the section may appear anywhere. */
+    const char *lcfg_default[] = {
+        "",
+        "[config]\n",
+        "[config]\n; comment only\n",
+        "[default]\nleft.tap = a\n",
+        "[config]\n[default]\nleft.tap = a\n",
+    };
+    for (size_t i = 0; i < sizeof(lcfg_default) / sizeof(lcfg_default[0]); i++) {
+        c = config_parse(lcfg_default[i], strlen(lcfg_default[i]), err, sizeof(err));
+        assert(c != NULL && c->debug_level == LOG_LEVEL_INFO);
+        config_free(c);
+    }
+    struct {
+        const char *text;
+        LogLevel want;
+        size_t apps;
+    } lvls[] = {
+        {"[config]\ndebug_level = debug\n", LOG_LEVEL_DEBUG, 0},
+        {"[config]\ndebug_level = INFO\n", LOG_LEVEL_INFO, 0},
+        {"[config]\ndebug_level = warning\n", LOG_LEVEL_WARNING, 0},
+        {"[config]\ndebug_level = Warn\n", LOG_LEVEL_WARNING, 0},
+        {"[config]\ndebug_level = error\n", LOG_LEVEL_ERROR, 0},
+        {"[default]\nleft.tap = a\n"
+         "[config]\ndebug_level = \"Debug\" ; noisy\n"
+         "[app:x.exe]\nleft.tap = b\n",
+         LOG_LEVEL_DEBUG, 1},
+        {"[app:x.exe]\nleft.tap = b\n"
+         "[config]\ndebug_level = error\n"
+         "[default]\nleft.tap = a\n",
+         LOG_LEVEL_ERROR, 1},
+    };
+    for (size_t i = 0; i < sizeof(lvls) / sizeof(lvls[0]); i++) {
+        err[0] = '\0';
+        c = config_parse(lvls[i].text, strlen(lvls[i].text), err, sizeof(err));
+        if (c == NULL) {
+            fprintf(stderr, "config_selftest: debug_level case %zu failed: %s\n", i, err);
+            return 1;
+        }
+        assert(c->debug_level == lvls[i].want);
+        assert(c->app_count == lvls[i].apps);
+        config_free(c);
+    }
+
     /* Empty config is valid and resolves nothing. */
     c = config_parse("", 0, err, sizeof(err));
     assert(c != NULL && c->app_count == 0);
@@ -796,6 +1111,26 @@ int config_selftest(void) {
         {"[default]\nhold_threshold_ms = 99999999\n", "hold_threshold_ms must be"},
         {"[default]\nleft.tap = a\n[default]\nleft.tap = b\n", "duplicate [default]"},
         {"[app:Slack.exe]\nleft.tap = a\n[app:slack]\nleft.tap = b\n", "duplicate section"},
+        {"[app:Godot*.exe]\nleft.tap = a\n[app:godot*]\nleft.tap = b\n", "duplicate section"},
+        {"[app:godot**.exe]\nleft.tap = a\n[app:godot*.exe]\nleft.tap = b\n",
+         "duplicate section"},
+        {"[app:*]\nleft.tap = a\n[app:*.exe]\nleft.tap = b\n", "duplicate section"},
+        {"[app:]\nleft.tap = a\n", "invalid app name"},
+        {"[app:bad<name>.exe]\nleft.tap = a\n", "invalid app name"},
+        {"[config]\ndebug_level = debug\n[config]\ndebug_level = info\n", "duplicate [config]"},
+        {"[config]\ndebug_level = debug\ndebug_level = info\n", "duplicate debug_level"},
+        {"[config]\nlevel = info\n", "use \"debug_level"},
+        {"[config]\nlog_level = info\n", "use \"debug_level"},
+        {"[config]\nfoo = 1\n", "unknown key \"foo\" in [config]"},
+        {"[config]\nleft.tap = a\n", "unknown key \"left.tap\" in [config]"},
+        {"[config]\nhold_threshold_ms = 300\n", "unknown key \"hold_threshold_ms\" in [config]"},
+        {"[default]\ndebug_level = debug\n", "only allowed in the [config] section"},
+        {"[app:x.exe]\ndebug_level = debug\n", "only allowed in the [config] section"},
+        {"[default]\nlevel = debug\n", "unknown key \"level\""},
+        {"[default]\nlog_level = debug\n", "unknown key \"log_level\""},
+        {"[config]\ndebug_level = verbose\n", "debug_level must be"},
+        {"[config]\ndebug_level = none\n", "debug_level must be"},
+        {"[config]\ndebug_level = \"\"\n", "missing value"},
         {"left.tap = a\n", "outside of a section"},
         {"[default]\nfoo\n", "expected `key = value`"},
         {"[default]\nleft.tap = a ; ok\nleft.hold = \"ctrl+z\" trailing\n", "unexpected text"},
