@@ -3,8 +3,7 @@
 A tiny Windows tray daemon for the **Elgato Stream Deck Pedal** (`VID 0x0FD9`,
 `PID 0x0086`), written in plain C17 with the Win32 API. It is a Windows take on
 [`markjaquith/laminar-terrace`](https://github.com/markjaquith/laminar-terrace):
-press the pedal and pedal combinations are typed into whatever app is in front
-of you, with different bindings per application.
+press the pedal and key combinations are sent to that currently focused app, with different bindings per application.
 
 - One thread, one wait loop, about 1 MB of working set.
 - Direct HID access through `hid.dll` / SetupAPI (no Stream Deck software).
